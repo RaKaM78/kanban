@@ -1,3 +1,24 @@
+
+
+Aller au contenu
+Utiliser Gmail avec un lecteur d'écran
+1 sur 62 067
+Personnel
+Boîte de réception
+Kad M <rmouhamad93@gmail.com>
+	
+Pièces jointes17:42 (il y a 4 minutes)
+	
+	
+À moi
+
+
+Raïz Kadir MOUHAMAD
+
+ Une pièce jointe  •  Analysé par Gmail
+Gestion de Projet.html
+Ce fichier a été partagé avec vous. Évitez de saisir des informations sensibles ou de cliquer sur des liens que vous ne reconnaissez pas.
+
 <!DOCTYPE html>
 <html lang="fr">
 <head>
@@ -2116,6 +2137,8 @@ body {
     <button class="icon-btn" id="btnGlobalExportCsv" title="Exporter en CSV" aria-label="Exporter en CSV">⬇️</button>
   </div>
   <div class="sub-toolbar" id="globalFilters">
+    <select id="fBoard" aria-label="Choisir le Kanban" title="Kanban affiché (Kanban, Tableau, Calendrier, Tableau de bord, CSV)"></select>
+    <button class="btn secondary" id="btnBoards" title="Dupliquer, renommer, supprimer ou exporter un Kanban">⧉ Dupliquer</button>
     <input type="search" id="fSearch" placeholder="🔍 Rechercher…" aria-label="Rechercher une tâche">
     <select id="fAssignee" aria-label="Filtrer par assigné"><option value="">Assigné à : tous</option></select>
     <select id="fPriorite" aria-label="Filtrer par priorité"><option value="">Priorité : toutes</option></select>
@@ -2137,8 +2160,6 @@ body {
 
   <div id="view-kanban" class="view">
     <div class="sub-toolbar">
-      <select id="fBoard" aria-label="Choisir le Kanban" title="Changer de Kanban"></select>
-      <button class="btn secondary" id="btnBoards" title="Dupliquer, renommer ou supprimer un Kanban">⧉ Dupliquer</button>
       <select id="fSortBy" aria-label="Trier par"><option value="default">Trier : Par défaut</option><option value="priorite">Trier : Priorité</option><option value="deadline">Trier : Deadline</option></select>
       <select id="fGroupBy" aria-label="Grouper par"><option value="statut">Grouper : Statut</option><option value="priorite">Grouper : Priorité</option><option value="type">Grouper : Type</option></select>
       <button class="btn secondary" id="btnToggleView" title="Basculer vue colonnes / liste">📱</button>
@@ -2757,8 +2778,9 @@ function switchBoard(id) {
   selectedTaskIds.clear();
   applyActiveBoard();
 }
-// Tâches filtrées (barre de filtres) ET appartenant au Kanban actif.
-const boardRecords = () => filteredRecords().filter((r) => boardIdOf(r) === state.activeBoardId);
+// Tâches du Kanban actif, après filtres (filteredRecords applique déjà le Kanban actif).
+const boardRecords = () => filteredRecords();
+const inActiveBoard = (r) => boardIdOf(r) === state.activeBoardId;
 // Sans colonne « Kanban » mappée, Grist ne stockerait pas l'appartenance : après rechargement,
 // les tâches d'un Kanban dupliqué retomberaient sur le principal. On refuse donc d'écrire.
 const isBoardColumnMissing = () => !!colMappings && !colMappings.Kanban;
@@ -2782,6 +2804,7 @@ function patchRecordLocally(id, fields) {
 function filteredRecords() {
   const f = state.filters;
   return state.records.filter((r) => {
+    if (boardIdOf(r) !== state.activeBoardId) return false; // Kanban actif (tous les onglets)
     if (f.search) {
       const q = f.search.toLowerCase();
       if (!`${r.Description || ""} ${r.Notes || ""}`.toLowerCase().includes(q)) return false;
@@ -3057,6 +3080,7 @@ const ALERT_KIND = {
 function getOverdueTasks() {
   const now = new Date();
   return state.records
+    .filter(inActiveBoard)
     .filter((r) => {
       const lane = state.columnsConfig?.find((l) => l.statut === r.Statut);
       if (lane?.dashCategory === "done" || lane?.dashCategory === "cancelled") return false;
@@ -3071,7 +3095,8 @@ function getAlertItems() {
   const soonLimit = new Date(now.getTime() + 3 * 86400000);
   const milestoneLimit = new Date(now.getTime() + 14 * 86400000);
   const items = [];
-  state.records.forEach((r) => {
+  const boardTasks = state.records.filter(inActiveBoard);
+  boardTasks.forEach((r) => {
     const lane = state.columnsConfig.find((l) => l.statut === r.Statut);
     const active = lane?.dashCategory !== "done" && lane?.dashCategory !== "cancelled";
     if (!active) return;
@@ -3080,7 +3105,7 @@ function getAlertItems() {
     else if (d && d <= soonLimit) items.push({ type: "soon", task: r, date: d });
     if (isTaskBlocked(r)) items.push({ type: "blocked", task: r, date: null });
   });
-  computeMilestones(state.records).forEach((m) => {
+  computeMilestones(boardTasks).forEach((m) => {
     const lane = state.columnsConfig.find((l) => l.statut === m.task.Statut);
     const active = lane?.dashCategory !== "done" && lane?.dashCategory !== "cancelled";
     if (active && m.date <= milestoneLimit)
@@ -3172,6 +3197,32 @@ const CSV_HEADERS = {
   DerniereMaj: "DerniereMaj",
   Notes: "Notes",
 };
+const CSV_COLS = [
+    "Description",
+    "Priorite",
+    "Statut",
+    "Deadline",
+    "AssigneA",
+    "Type",
+    "Responsable",
+    "CreeLe",
+    "DerniereMaj",
+    "Notes",
+  ];
+// Exporte chaque Kanban dans son propre fichier (toutes ses tâches, sans les filtres de recherche).
+function exportAllBoardsCsv() {
+  allBoards().forEach((b, i) =>
+    setTimeout(
+      () =>
+        downloadCsv(
+          CSV_COLS,
+          state.records.filter((r) => boardIdOf(r) === b.id),
+          b.name,
+        ),
+      i * 400,
+    ),
+  );
+}
 function exportCsv() {
   const cols = [
     "Description",
@@ -3185,7 +3236,12 @@ function exportCsv() {
     "DerniereMaj",
     "Notes",
   ];
-  const rows = filteredRecords();
+  downloadCsv(cols, filteredRecords(), activeBoard().name);
+}
+// Un fichier CSV par Kanban : le nom du fichier porte le nom du Kanban.
+const slugify = (str) =>
+  String(str).normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-zA-Z0-9]+/g, "-").replace(/^-|-$/g, "").toLowerCase() || "kanban";
+function downloadCsv(cols, rows, boardName) {
   const csv = [
     cols.map((c) => csvEscape(CSV_HEADERS[c] || c)).join(","),
     ...rows.map((r) => cols.map((c) => csvEscape(csvValue(r, c))).join(",")),
@@ -3194,7 +3250,7 @@ function exportCsv() {
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;
-  a.download = `kanban-export-${new Date().toISOString().slice(0, 10)}.csv`;
+  a.download = `${slugify(boardName)}-export-${new Date().toISOString().slice(0, 10)}.csv`;
   a.click();
   URL.revokeObjectURL(url);
 }
@@ -4267,7 +4323,7 @@ const HELP_SHORTCUTS = [
 const HELP_FEATURES = [
   {
     title: "⧉ Plusieurs Kanbans (duplication)",
-    text: "Sur l'onglet Kanban, « ⧉ Dupliquer » crée un nouveau Kanban avec les mêmes colonnes (option : copier aussi les tâches). Le menu en haut à gauche change de Kanban. Une tâche créée sur un Kanban dupliqué n'apparaît que sur celui-ci, pas sur l'original. Le même panneau permet de renommer ou supprimer un Kanban (ses tâches retournent alors sur le principal, rien n'est détruit). Prérequis : mapper la colonne optionnelle « Kanban » (type Texte) dans le panneau du widget.",
+    text: "Dans la barre de filtres (visible sur tous les onglets), « ⧉ Dupliquer » crée un nouveau Kanban avec les mêmes colonnes (option : copier aussi les tâches). Le menu à côté change de Kanban : Kanban, Tableau, Calendrier, Tableau de bord, alertes 🔔 et export CSV ⬇️ n'affichent alors que ce Kanban (un fichier CSV par Kanban, ou tous d'un coup depuis le panneau). Une tâche créée sur un Kanban dupliqué n'apparaît que sur celui-ci, pas sur l'original. Le même panneau permet de renommer ou supprimer un Kanban (ses tâches retournent alors sur le principal, rien n'est détruit). Prérequis : mapper la colonne optionnelle « Kanban » (type Texte) dans le panneau du widget.",
   },
   {
     title: "🔗 Dépendances entre tâches",
@@ -4467,7 +4523,7 @@ function renderBoardsModal() {
   document.getElementById("boardsModal").innerHTML = `
     <h2>⧉ Kanbans</h2>
     ${missing ? `<div class="warning-banner">⚠️ ${escapeHtml(BOARD_COLUMN_HELP)}</div>` : ""}
-    <p style="font-size:12px;color:var(--muted);margin:0 0 10px;">Chaque Kanban a ses propres colonnes ; une tâche créée sur un Kanban n'apparaît que sur celui-ci (les onglets Tableau, Calendrier et Tableau de bord restent globaux).</p>
+    <p style="font-size:12px;color:var(--muted);margin:0 0 10px;">Chaque Kanban a ses propres colonnes ; une tâche créée sur un Kanban n'apparaît que sur celui-ci (Tableau, Calendrier, Tableau de bord et export CSV suivent le Kanban sélectionné).</p>
     <div id="boards-list">
       ${allBoards()
         .map(
@@ -4488,11 +4544,13 @@ function renderBoardsModal() {
     </label>
     <p style="font-size:11.5px;color:var(--muted);margin:0 0 12px;">Par défaut le nouveau Kanban démarre vide : seules les colonnes sont copiées. Vous pourrez y créer vos tâches sans qu'elles apparaissent sur l'original.</p>
     <div class="modal-actions" style="display:flex;gap:8px;justify-content:flex-end;">
+      <button class="btn secondary" id="bd-export" title="Un fichier CSV par Kanban">⬇️ CSV de chaque Kanban</button>
       <button class="btn secondary" id="bd-close">Fermer</button>
       <button class="btn" id="bd-create" ${missing ? "disabled" : ""}>⧉ Dupliquer</button>
     </div>`;
   const modal = document.getElementById("boardsModal");
   document.getElementById("bd-close").onclick = () => closeOverlay("boardsOverlay");
+  document.getElementById("bd-export").onclick = exportAllBoardsCsv;
   document.getElementById("bd-create").onclick = async () => {
     const name = document.getElementById("bd-name").value;
     const copy = document.getElementById("bd-copy").checked;
@@ -7160,6 +7218,7 @@ function renderTab(tab) {
     wbResizeCanvas();
     renderWbOverlay();
   } else if (tab === "dashboard") renderDashboard();
+  renderBoardSelect();
   refreshFilterOptions();
   refreshOverdueBadge();
   renderGlobalStats();
@@ -7270,3 +7329,5 @@ document.getElementById("btnToggleView").onclick = () => {
 </script>
 </body>
 </html>
+
+Affichage de Gestion de Projet.html en cours...
