@@ -2214,6 +2214,7 @@ body {
 <div class="overlay hidden" id="dashConfigOverlay"><div class="modal" id="dashConfigModal" role="dialog" aria-modal="true"></div></div>
 <div class="overlay hidden" id="templatesOverlay"><div class="modal" id="templatesModal" role="dialog" aria-modal="true"></div></div>
 <div class="overlay hidden" id="subtaskOverlay"><div class="modal" id="subtaskModal" role="dialog" aria-modal="true"></div></div>
+<div class="overlay hidden" id="pdfOverlay"><div class="modal" id="pdfModal" role="dialog" aria-modal="true"></div></div>
 <div class="overlay hidden" id="boardsOverlay"><div class="modal" id="boardsModal" role="dialog" aria-modal="true"></div></div>
 <div class="overlay hidden" id="helpOverlay"><div class="modal" id="helpModal" role="dialog" aria-modal="true"></div></div>
 <canvas id="confetti-canvas"></canvas>
@@ -2848,6 +2849,7 @@ function anyOverlayOpen() {
     "templatesOverlay",
     "subtaskOverlay",
     "boardsOverlay",
+    "pdfOverlay",
     "helpOverlay",
   ].some((id) => !document.getElementById(id).classList.contains("hidden"));
 }
@@ -2858,6 +2860,7 @@ function closeAllOverlays() {
   closeOverlay("templatesOverlay");
   closeOverlay("subtaskOverlay");
   closeOverlay("boardsOverlay");
+  closeOverlay("pdfOverlay");
   closeOverlay("helpOverlay");
 }
 function showToast(msg, ok = false) {
@@ -7152,7 +7155,10 @@ function initDashboard() {
     }
   });
   document.getElementById("btnDashExport").onclick = exportCsv;
-  document.getElementById("pfPdf").onclick = exportPortfolioPdf;
+  document.getElementById("pfPdf").onclick = openPdfDialog;
+  document.getElementById("pdfOverlay").addEventListener("click", (e) => {
+    if (e.target.id === "pdfOverlay") closeOverlay("pdfOverlay");
+  });
   document.getElementById("btnDashPrint").onclick = () => {
     const f = state.filters || {};
     const activeFilters = [
@@ -7455,7 +7461,7 @@ function drawPdfTimeline(doc, projects, W) {
 }
 
 // Construit le PDF (fonction testable : ne touche pas au DOM hors mesure de texte).
-function buildPortfolioPdf() {
+function buildPortfolioPdf(headerName = DEFAULT_PDF_HEADER) {
   const projects = pfBuildProjects().filter((p) => !pfFilter.size || pfFilter.has(p.name));
   const lanes = state.columnsConfig || [];
   const laneOf = (st) => lanes.find((l) => l.statut === st);
@@ -7603,16 +7609,48 @@ function buildPortfolioPdf() {
     });
   });
   if (!projects.length) doc.paragraph(PDF_M, "Aucune tâche à afficher.", { size: 10, width: W });
-  return doc.build({ headerLeft: `Khronos — Tableau · ${board}`, footerLeft: `Généré le ${fmtDateTime(now)}` });
+  return doc.build({ headerLeft: `${(headerName || "").trim() || DEFAULT_PDF_HEADER} — Tableau · ${board}`, footerLeft: `Généré le ${fmtDateTime(now)}` });
 }
-function exportPortfolioPdf() {
-  const bytes = buildPortfolioPdf();
+const DEFAULT_PDF_HEADER = "Khronos";
+const pdfHeaderStore = makeLocalStore("khronos_pdf_header");
+function exportPortfolioPdf(headerName) {
+  const name = (headerName || "").trim() || DEFAULT_PDF_HEADER;
+  const bytes = buildPortfolioPdf(name);
   const url = URL.createObjectURL(new Blob([bytes], { type: "application/pdf" }));
   const a = document.createElement("a");
   a.href = url;
   a.download = `${slugify(activeBoard().name)}-tableau-${new Date().toISOString().slice(0, 10)}.pdf`;
   a.click();
   setTimeout(() => URL.revokeObjectURL(url), 2000);
+}
+// Petite fenêtre : nom affiché en tête de chaque page du PDF (mémorisé sur cet appareil).
+function openPdfDialog() {
+  const saved = pdfHeaderStore.load();
+  const modal = document.getElementById("pdfModal");
+  modal.innerHTML = `
+    <h3 style="margin:0 0 10px;">📄 PDF détaillé</h3>
+    <div class="field"><label for="pdf-header">Nom en tête de page</label>
+      <input type="text" id="pdf-header" maxlength="60" placeholder="${DEFAULT_PDF_HEADER}" value="${escapeHtml(typeof saved === "string" ? saved : DEFAULT_PDF_HEADER)}"></div>
+    <p style="font-size:11.5px;color:var(--muted);margin:0 0 12px;">Affiché en haut de chaque page, suivi de « Tableau · ${escapeHtml(activeBoard().name)} ». Laissez vide pour « ${DEFAULT_PDF_HEADER} ».</p>
+    <div class="modal-actions" style="display:flex;gap:8px;justify-content:flex-end;">
+      <button class="btn secondary" id="pdf-cancel">Annuler</button>
+      <button class="btn" id="pdf-go">⬇️ Télécharger</button>
+    </div>`;
+  const input = document.getElementById("pdf-header");
+  const go = () => {
+    const name = input.value.trim();
+    pdfHeaderStore.save(name || DEFAULT_PDF_HEADER);
+    closeOverlay("pdfOverlay");
+    exportPortfolioPdf(name);
+  };
+  document.getElementById("pdf-cancel").onclick = () => closeOverlay("pdfOverlay");
+  document.getElementById("pdf-go").onclick = go;
+  input.onkeydown = (e) => {
+    if (e.key === "Enter") go();
+  };
+  openOverlay("pdfOverlay");
+  input.focus();
+  input.select();
 }
 
 function renderTab(tab) {
