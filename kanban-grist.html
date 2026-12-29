@@ -2116,6 +2116,8 @@ body {
     <button class="icon-btn" id="btnGlobalExportCsv" title="Exporter en CSV" aria-label="Exporter en CSV">⬇️</button>
   </div>
   <div class="sub-toolbar" id="globalFilters">
+    <select id="fBoard" aria-label="Choisir le Kanban" title="Kanban affiché (Kanban, Tableau, Calendrier, Tableau de bord, CSV)"></select>
+    <button class="btn secondary" id="btnBoards" title="Dupliquer, renommer, supprimer ou exporter un Kanban">⧉ Dupliquer</button>
     <input type="search" id="fSearch" placeholder="🔍 Rechercher…" aria-label="Rechercher une tâche">
     <select id="fAssignee" aria-label="Filtrer par assigné"><option value="">Assigné à : tous</option></select>
     <select id="fPriorite" aria-label="Filtrer par priorité"><option value="">Priorité : toutes</option></select>
@@ -2137,8 +2139,6 @@ body {
 
   <div id="view-kanban" class="view">
     <div class="sub-toolbar">
-      <select id="fBoard" aria-label="Choisir le Kanban" title="Changer de Kanban"></select>
-      <button class="btn secondary" id="btnBoards" title="Dupliquer, renommer ou supprimer un Kanban">⧉ Dupliquer</button>
       <select id="fSortBy" aria-label="Trier par"><option value="default">Trier : Par défaut</option><option value="priorite">Trier : Priorité</option><option value="deadline">Trier : Deadline</option></select>
       <select id="fGroupBy" aria-label="Grouper par"><option value="statut">Grouper : Statut</option><option value="priorite">Grouper : Priorité</option><option value="type">Grouper : Type</option></select>
       <button class="btn secondary" id="btnToggleView" title="Basculer vue colonnes / liste">📱</button>
@@ -2165,6 +2165,7 @@ body {
       <span id="pfRange" style="font-size:12.5px;font-weight:600;min-width:150px;text-align:center;"></span>
       <button class="icon-btn" id="pfNext" aria-label="Mois suivant">▶</button>
       <button class="btn secondary" id="pfToday">Aujourd'hui</button>
+      <button class="btn secondary" id="pfPdf" title="Télécharger un PDF détaillé (synthèse par projet, frise chronologique + fiche de chaque tâche)">📄 PDF détaillé</button>
     </div>
     <div id="pfMain" style="flex:1;overflow:auto;"></div>
   </div>
@@ -2507,6 +2508,7 @@ function getActiveLanes() {
   const field = state.groupBy === "priorite" ? "Priorite" : "Type";
   const values = new Set();
   boardRecords().forEach((r) => values.add(r[field] || "(Aucun)"));
+  if (field === "Type") state.typeChoices.forEach((c) => values.add(c)); // colonnes même vides
   let ordered;
   if (field === "Priorite") {
     const order = ["Urgent", "Haute", "Moyenne", "Basse", "(Aucun)"];
@@ -2612,6 +2614,28 @@ async function deleteTask(rowId) {
   if (!gristAvailable) throw new Error("Grist indisponible");
   await grist.selectedTable.destroy(rowId);
 }
+// Lit les choix (« widgetOptions.choices ») de la colonne Grist mappée sur un champ logique.
+// Sans cela, un Type ajouté dans la colonne mais encore inutilisé n'apparaîtrait nulle part.
+async function fetchColumnChoices(logicalName) {
+  if (!gristAvailable || !colMappings?.[logicalName]) return null;
+  try {
+    const tableId = await grist.selectedTable.getTableId();
+    const [tables, cols] = await Promise.all([
+      grist.docApi.fetchTable("_grist_Tables"),
+      grist.docApi.fetchTable("_grist_Tables_column"),
+    ]);
+    const tRef = tables.id[tables.tableId.indexOf(tableId)];
+    for (let i = 0; i < cols.id.length; i++) {
+      if (cols.parentId[i] === tRef && cols.colId[i] === colMappings[logicalName]) {
+        const wo = JSON.parse(cols.widgetOptions[i] || "{}");
+        return Array.isArray(wo.choices) ? wo.choices.map(String) : [];
+      }
+    }
+  } catch (e) {
+    console.warn("Choix de colonne illisibles", e);
+  }
+  return null;
+}
 function makeLocalStore(key) {
   return {
     load: () => {
@@ -2699,6 +2723,7 @@ function saveManualAttention(list) {
 /* ===== ÉTAT (store observable) ===== */
 const state = {
   records: [],
+  typeChoices: [], // choix définis dans la colonne Grist « Type » (même s'ils n'ont encore aucune tâche)
   columnsConfig: null, // colonnes du Kanban ACTIF (voir applyActiveBoard)
   mainColumns: null, // colonnes du Kanban principal
   boards: { mainName: DEFAULT_MAIN_BOARD_NAME, extras: [] }, // Kanbans dupliqués : { id, name, lanes }
@@ -2718,7 +2743,18 @@ const notify = () => listeners.forEach((fn) => fn());
 function setRecords(records) {
   state.records = records;
   notify();
+  syncTypeChoices();
 }
+async function syncTypeChoices() {
+  const choices = await fetchColumnChoices("Type");
+  if (!choices || JSON.stringify(choices) === JSON.stringify(state.typeChoices)) return;
+  state.typeChoices = choices;
+  notify();
+}
+// Modifier la liste des choix dans Grist ne déclenche pas onRecords : on relit régulièrement.
+window.addEventListener("focus", () => syncTypeChoices());
+document.addEventListener("visibilitychange", () => !document.hidden && syncTypeChoices());
+setInterval(() => syncTypeChoices(), 8000);
 function setColumnsConfig(cfg) {
   const normalized = normalizeColumnsConfig(cfg);
   state.mainColumns = normalized;
@@ -2757,8 +2793,9 @@ function switchBoard(id) {
   selectedTaskIds.clear();
   applyActiveBoard();
 }
-// Tâches filtrées (barre de filtres) ET appartenant au Kanban actif.
-const boardRecords = () => filteredRecords().filter((r) => boardIdOf(r) === state.activeBoardId);
+// Tâches du Kanban actif, après filtres (filteredRecords applique déjà le Kanban actif).
+const boardRecords = () => filteredRecords();
+const inActiveBoard = (r) => boardIdOf(r) === state.activeBoardId;
 // Sans colonne « Kanban » mappée, Grist ne stockerait pas l'appartenance : après rechargement,
 // les tâches d'un Kanban dupliqué retomberaient sur le principal. On refuse donc d'écrire.
 const isBoardColumnMissing = () => !!colMappings && !colMappings.Kanban;
@@ -2782,6 +2819,7 @@ function patchRecordLocally(id, fields) {
 function filteredRecords() {
   const f = state.filters;
   return state.records.filter((r) => {
+    if (boardIdOf(r) !== state.activeBoardId) return false; // Kanban actif (tous les onglets)
     if (f.search) {
       const q = f.search.toLowerCase();
       if (!`${r.Description || ""} ${r.Notes || ""}`.toLowerCase().includes(q)) return false;
@@ -3007,6 +3045,7 @@ function refreshFilterOptions() {
     decodeChoiceList(r.AssigneA).forEach((a) => assignees.add(a));
     if (r.Type) types.add(r.Type);
   });
+  state.typeChoices.forEach((c) => types.add(c));
   fillSelect("fAssignee", "Assigné à : tous", [...assignees].sort());
   fillSelect("fType", "Type : tous", [...types].sort());
 }
@@ -3057,6 +3096,7 @@ const ALERT_KIND = {
 function getOverdueTasks() {
   const now = new Date();
   return state.records
+    .filter(inActiveBoard)
     .filter((r) => {
       const lane = state.columnsConfig?.find((l) => l.statut === r.Statut);
       if (lane?.dashCategory === "done" || lane?.dashCategory === "cancelled") return false;
@@ -3071,7 +3111,8 @@ function getAlertItems() {
   const soonLimit = new Date(now.getTime() + 3 * 86400000);
   const milestoneLimit = new Date(now.getTime() + 14 * 86400000);
   const items = [];
-  state.records.forEach((r) => {
+  const boardTasks = state.records.filter(inActiveBoard);
+  boardTasks.forEach((r) => {
     const lane = state.columnsConfig.find((l) => l.statut === r.Statut);
     const active = lane?.dashCategory !== "done" && lane?.dashCategory !== "cancelled";
     if (!active) return;
@@ -3080,7 +3121,7 @@ function getAlertItems() {
     else if (d && d <= soonLimit) items.push({ type: "soon", task: r, date: d });
     if (isTaskBlocked(r)) items.push({ type: "blocked", task: r, date: null });
   });
-  computeMilestones(state.records).forEach((m) => {
+  computeMilestones(boardTasks).forEach((m) => {
     const lane = state.columnsConfig.find((l) => l.statut === m.task.Statut);
     const active = lane?.dashCategory !== "done" && lane?.dashCategory !== "cancelled";
     if (active && m.date <= milestoneLimit)
@@ -3172,6 +3213,32 @@ const CSV_HEADERS = {
   DerniereMaj: "DerniereMaj",
   Notes: "Notes",
 };
+const CSV_COLS = [
+    "Description",
+    "Priorite",
+    "Statut",
+    "Deadline",
+    "AssigneA",
+    "Type",
+    "Responsable",
+    "CreeLe",
+    "DerniereMaj",
+    "Notes",
+  ];
+// Exporte chaque Kanban dans son propre fichier (toutes ses tâches, sans les filtres de recherche).
+function exportAllBoardsCsv() {
+  allBoards().forEach((b, i) =>
+    setTimeout(
+      () =>
+        downloadCsv(
+          CSV_COLS,
+          state.records.filter((r) => boardIdOf(r) === b.id),
+          b.name,
+        ),
+      i * 400,
+    ),
+  );
+}
 function exportCsv() {
   const cols = [
     "Description",
@@ -3185,7 +3252,12 @@ function exportCsv() {
     "DerniereMaj",
     "Notes",
   ];
-  const rows = filteredRecords();
+  downloadCsv(cols, filteredRecords(), activeBoard().name);
+}
+// Un fichier CSV par Kanban : le nom du fichier porte le nom du Kanban.
+const slugify = (str) =>
+  String(str).normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-zA-Z0-9]+/g, "-").replace(/^-|-$/g, "").toLowerCase() || "kanban";
+function downloadCsv(cols, rows, boardName) {
   const csv = [
     cols.map((c) => csvEscape(CSV_HEADERS[c] || c)).join(","),
     ...rows.map((r) => cols.map((c) => csvEscape(csvValue(r, c))).join(",")),
@@ -3194,7 +3266,7 @@ function exportCsv() {
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;
-  a.download = `kanban-export-${new Date().toISOString().slice(0, 10)}.csv`;
+  a.download = `${slugify(boardName)}-export-${new Date().toISOString().slice(0, 10)}.csv`;
   a.click();
   URL.revokeObjectURL(url);
 }
@@ -3791,7 +3863,7 @@ function openTaskModal(id) {
     )
     .join("");
 
-  const typeOptions = [...new Set(state.records.map((r) => r.Type).filter(Boolean))];
+  const typeOptions = [...new Set([...state.typeChoices, ...state.records.map((r) => r.Type).filter(Boolean)])];
   if (t.Type && !typeOptions.includes(t.Type)) typeOptions.push(t.Type);
   typeOptions.sort((a, b) => a.localeCompare(b, "fr"));
 
@@ -4267,7 +4339,7 @@ const HELP_SHORTCUTS = [
 const HELP_FEATURES = [
   {
     title: "⧉ Plusieurs Kanbans (duplication)",
-    text: "Sur l'onglet Kanban, « ⧉ Dupliquer » crée un nouveau Kanban avec les mêmes colonnes (option : copier aussi les tâches). Le menu en haut à gauche change de Kanban. Une tâche créée sur un Kanban dupliqué n'apparaît que sur celui-ci, pas sur l'original. Le même panneau permet de renommer ou supprimer un Kanban (ses tâches retournent alors sur le principal, rien n'est détruit). Prérequis : mapper la colonne optionnelle « Kanban » (type Texte) dans le panneau du widget.",
+    text: "Dans la barre de filtres (visible sur tous les onglets), « ⧉ Dupliquer » crée un nouveau Kanban avec les mêmes colonnes (option : copier aussi les tâches). Le menu à côté change de Kanban : Kanban, Tableau, Calendrier, Tableau de bord, alertes 🔔 et export CSV ⬇️ n'affichent alors que ce Kanban (un fichier CSV par Kanban, ou tous d'un coup depuis le panneau). Une tâche créée sur un Kanban dupliqué n'apparaît que sur celui-ci, pas sur l'original. Le même panneau permet de renommer ou supprimer un Kanban (ses tâches retournent alors sur le principal, rien n'est détruit). Prérequis : mapper la colonne optionnelle « Kanban » (type Texte) dans le panneau du widget.",
   },
   {
     title: "🔗 Dépendances entre tâches",
@@ -4467,7 +4539,7 @@ function renderBoardsModal() {
   document.getElementById("boardsModal").innerHTML = `
     <h2>⧉ Kanbans</h2>
     ${missing ? `<div class="warning-banner">⚠️ ${escapeHtml(BOARD_COLUMN_HELP)}</div>` : ""}
-    <p style="font-size:12px;color:var(--muted);margin:0 0 10px;">Chaque Kanban a ses propres colonnes ; une tâche créée sur un Kanban n'apparaît que sur celui-ci (les onglets Tableau, Calendrier et Tableau de bord restent globaux).</p>
+    <p style="font-size:12px;color:var(--muted);margin:0 0 10px;">Chaque Kanban a ses propres colonnes ; une tâche créée sur un Kanban n'apparaît que sur celui-ci (Tableau, Calendrier, Tableau de bord et export CSV suivent le Kanban sélectionné).</p>
     <div id="boards-list">
       ${allBoards()
         .map(
@@ -4488,11 +4560,13 @@ function renderBoardsModal() {
     </label>
     <p style="font-size:11.5px;color:var(--muted);margin:0 0 12px;">Par défaut le nouveau Kanban démarre vide : seules les colonnes sont copiées. Vous pourrez y créer vos tâches sans qu'elles apparaissent sur l'original.</p>
     <div class="modal-actions" style="display:flex;gap:8px;justify-content:flex-end;">
+      <button class="btn secondary" id="bd-export" title="Un fichier CSV par Kanban">⬇️ CSV de chaque Kanban</button>
       <button class="btn secondary" id="bd-close">Fermer</button>
       <button class="btn" id="bd-create" ${missing ? "disabled" : ""}>⧉ Dupliquer</button>
     </div>`;
   const modal = document.getElementById("boardsModal");
   document.getElementById("bd-close").onclick = () => closeOverlay("boardsOverlay");
+  document.getElementById("bd-export").onclick = exportAllBoardsCsv;
   document.getElementById("bd-create").onclick = async () => {
     const name = document.getElementById("bd-name").value;
     const copy = document.getElementById("bd-copy").checked;
@@ -7078,6 +7152,7 @@ function initDashboard() {
     }
   });
   document.getElementById("btnDashExport").onclick = exportCsv;
+  document.getElementById("pfPdf").onclick = exportPortfolioPdf;
   document.getElementById("btnDashPrint").onclick = () => {
     const f = state.filters || {};
     const activeFilters = [
@@ -7152,6 +7227,394 @@ function renderDashConfigModal() {
 
 /* ===== NAVIGATION PAR ONGLETS ===== */
 let currentTab = "kanban";
+/* ===== EXPORT PDF de l'onglet Tableau (générateur minimal, sans dépendance) =====
+   Produit un vrai fichier PDF (A4, polices Helvetica standard) : synthèse par projet, frise
+   chronologique, puis le détail de chaque tâche. Respecte le Kanban actif, les filtres et les projets sélectionnés. */
+const PDF_W = 595.28,
+  PDF_H = 841.89,
+  PDF_M = 40;
+// Texte -> octets WinAnsi (accents français OK) ; les caractères non représentables (émojis) sont retirés.
+const WIN_ANSI = { "€": 0x80, "…": 0x85, "‘": 0x91, "’": 0x92, "“": 0x93, "”": 0x94, "•": 0x95, "–": 0x96, "—": 0x97, "œ": 0x9c, "Œ": 0x8c };
+function pdfSafe(str) {
+  let out = "";
+  for (const ch of String(str ?? "").replace(/[\u00a0\u202f]/g, " ")) {
+    const c = ch.codePointAt(0);
+    if (ch === "\n" || ch === "\t") out += " ";
+    else if (WIN_ANSI[ch]) out += String.fromCharCode(WIN_ANSI[ch]);
+    else if (c >= 32 && c < 127) out += ch;
+    else if (c >= 160 && c < 256) out += ch;
+  }
+  return out;
+}
+const pdfEsc = (s) => s.replace(/[\\()]/g, "\\$&");
+const pdfHex = (hex) => {
+  const m = /^#?([0-9a-f]{6})$/i.exec(hex || "");
+  const n = m ? parseInt(m[1], 16) : 0x888888;
+  return [(n >> 16) & 255, (n >> 8) & 255, n & 255].map((v) => (v / 255).toFixed(3)).join(" ");
+};
+let _pdfCtx = null;
+// Arial/Liberation Sans ont les mêmes métriques que Helvetica : mesure fiable via canvas.
+function pdfTextWidth(str, size, bold) {
+  try {
+    _pdfCtx = _pdfCtx || document.createElement("canvas").getContext("2d");
+    _pdfCtx.font = `${bold ? "bold " : ""}${size}px Helvetica, Arial, "Liberation Sans", sans-serif`;
+    return _pdfCtx.measureText(str).width;
+  } catch {
+    return str.length * size * 0.52;
+  }
+}
+function pdfWrap(str, size, bold, maxW) {
+  const lines = [];
+  for (const para of String(str ?? "").split(/\r?\n/)) {
+    const words = pdfSafe(para).split(" ").filter(Boolean);
+    let cur = "";
+    for (const w of words) {
+      const t = cur ? cur + " " + w : w;
+      if (pdfTextWidth(t, size, bold) <= maxW) cur = t;
+      else {
+        if (cur) lines.push(cur);
+        // mot plus long que la ligne : coupe au caractère
+        let rest = w;
+        while (pdfTextWidth(rest, size, bold) > maxW && rest.length > 1) {
+          let k = rest.length;
+          while (k > 1 && pdfTextWidth(rest.slice(0, k), size, bold) > maxW) k--;
+          lines.push(rest.slice(0, k));
+          rest = rest.slice(k);
+        }
+        cur = rest;
+      }
+    }
+    lines.push(cur);
+  }
+  return lines.length ? lines : [""];
+}
+class PdfDoc {
+  constructor() {
+    this.pages = [];
+    this.newPage();
+  }
+  newPage() {
+    this.ops = [];
+    this.pages.push(this.ops);
+    this.y = PDF_M + 18; // espace pour l'en-tête
+    return this.y;
+  }
+  ensure(h) {
+    if (this.y + h > PDF_H - PDF_M - 14) this.newPage();
+  }
+  text(x, y, str, { size = 9, bold = false, color = "#222222" } = {}) {
+    const s = pdfEsc(pdfSafe(str));
+    if (!s) return;
+    this.ops.push(`BT /${bold ? "F2" : "F1"} ${size} Tf ${pdfHex(color)} rg ${x.toFixed(2)} ${(PDF_H - y).toFixed(2)} Td (${s}) Tj ET`);
+  }
+  rect(x, y, w, h, color) {
+    this.ops.push(`${pdfHex(color)} rg ${x.toFixed(2)} ${(PDF_H - y - h).toFixed(2)} ${w.toFixed(2)} ${h.toFixed(2)} re f`);
+  }
+  hline(x1, x2, y, color = "#d9dde3") {
+    this.ops.push(`${pdfHex(color)} RG 0.5 w ${x1.toFixed(2)} ${(PDF_H - y).toFixed(2)} m ${x2.toFixed(2)} ${(PDF_H - y).toFixed(2)} l S`);
+  }
+  // Écrit un paragraphe (avec sauts de page) ; renvoie le nombre de lignes.
+  paragraph(x, str, { size = 9, bold = false, color, width, lead = 1.32 } = {}) {
+    const lines = pdfWrap(str, size, bold, width);
+    lines.forEach((ln) => {
+      this.ensure(size * lead);
+      this.y += size * lead;
+      this.text(x, this.y - size * 0.25, ln, { size, bold, color });
+    });
+    return lines.length;
+  }
+  // En-têtes / pieds de page puis sérialisation binaire (1 caractère = 1 octet).
+  build({ headerLeft, footerLeft }) {
+    const n = this.pages.length;
+    this.pages.forEach((ops, i) => {
+      this.ops = ops;
+      this.text(PDF_M, PDF_M - 6, headerLeft, { size: 8.5, bold: true, color: "#4a5565" });
+      this.hline(PDF_M, PDF_W - PDF_M, PDF_M - 1, "#c9ced6");
+      this.text(PDF_M, PDF_H - 22, footerLeft, { size: 7.5, color: "#7a8494" });
+      const pg = `Page ${i + 1} / ${n}`;
+      this.text(PDF_W - PDF_M - pdfTextWidth(pg, 7.5, false), PDF_H - 22, pg, { size: 7.5, color: "#7a8494" });
+    });
+    const objs = [];
+    const add = (body) => objs.push(body) && objs.length;
+    add("<< /Type /Catalog /Pages 2 0 R >>");
+    add(`<< /Type /Pages /Kids [${this.pages.map((_, i) => `${5 + i * 2} 0 R`).join(" ")}] /Count ${n} >>`);
+    add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>");
+    add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>");
+    this.pages.forEach((ops, i) => {
+      const stream = ops.join("\n");
+      add(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${PDF_W} ${PDF_H}] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents ${6 + i * 2} 0 R >>`);
+      add(`<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`);
+    });
+    let out = "%PDF-1.4\n";
+    const offsets = [];
+    objs.forEach((body, i) => {
+      offsets.push(out.length);
+      out += `${i + 1} 0 obj\n${body}\nendobj\n`;
+    });
+    const xref = out.length;
+    out += `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n`;
+    offsets.forEach((o) => (out += String(o).padStart(10, "0") + " 00000 n \n"));
+    out += `trailer\n<< /Size ${objs.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF`;
+    const bytes = new Uint8Array(out.length);
+    for (let i = 0; i < out.length; i++) bytes[i] = out.charCodeAt(i) & 255;
+    return bytes;
+  }
+}
+// Frise chronologique : une barre par projet (avancement en couleur pleine) et une fine barre par tâche.
+const pdfTint = (hex, t) => {
+  const n = parseInt((/^#?([0-9a-f]{6})$/i.exec(hex || "") || [0, "888888"])[1], 16);
+  const mix = (c) => Math.round(c + (255 - c) * t);
+  return "#" + [(n >> 16) & 255, (n >> 8) & 255, n & 255].map((c) => mix(c).toString(16).padStart(2, "0")).join("");
+};
+function pdfFit(str, size, bold, maxW) {
+  let s = pdfSafe(str);
+  if (pdfTextWidth(s, size, bold) <= maxW) return s;
+  while (s.length > 1 && pdfTextWidth(s + "…", size, bold) > maxW) s = s.slice(0, -1);
+  return s.trimEnd() + "…";
+}
+function drawPdfTimeline(doc, projects, W) {
+  const dated = projects.filter((p) => p.start && p.end);
+  if (!dated.length) return;
+  const now = new Date();
+  let from = new Date(Math.min(...dated.map((p) => p.start.getTime()), now.getTime()));
+  let to = new Date(Math.max(...dated.map((p) => p.end.getTime()), now.getTime()));
+  from = new Date(from.getFullYear(), from.getMonth(), 1);
+  to = new Date(to.getFullYear(), to.getMonth() + 1, 1);
+  const maxTo = new Date(from.getFullYear(), from.getMonth() + 36, 1);
+  if (to > maxTo) to = maxTo;
+  const months = [];
+  for (let d = new Date(from); d < to; d = new Date(d.getFullYear(), d.getMonth() + 1, 1)) months.push(new Date(d));
+  const labelW = 135,
+    x0 = PDF_M + labelW,
+    gw = W - labelW,
+    span = to - from;
+  const xOf = (d) => x0 + gw * Math.min(1, Math.max(0, (d - from) / span));
+  const every = Math.max(1, Math.ceil(26 / (gw / months.length))); // 1 libellé tous les N mois si trop serré
+  const monthLabel = (d, i) => {
+    const m = d.toLocaleDateString("fr-FR", { month: "short" }).replace(".", "");
+    return i === 0 || d.getMonth() === 0 ? `${m} ${String(d.getFullYear()).slice(2)}` : m;
+  };
+
+  doc.y += 18;
+  doc.ensure(90);
+  doc.text(PDF_M, doc.y + 12, "Frise chronologique", { size: 13, bold: true, color: "#1b2430" });
+  doc.y += 22;
+
+  let segTop = 0;
+  const header = () => {
+    doc.rect(PDF_M, doc.y, W, 16, "#e8ecf2");
+    doc.text(PDF_M + 4, doc.y + 11, "Projet / tâche", { size: 8.5, bold: true, color: "#3a4556" });
+    months.forEach((d, i) => {
+      if (i % every === 0) doc.text(xOf(d) + 2, doc.y + 11, monthLabel(d, i), { size: 7.5, bold: true, color: "#3a4556" });
+    });
+    doc.y += 16;
+    segTop = doc.y;
+  };
+  // Quadrillage des mois + ligne « aujourd'hui », tracés sur le segment de page écoulé.
+  const flushGrid = () => {
+    if (doc.y <= segTop) return;
+    months.forEach((d) => doc.ops.push(`${pdfHex("#e6e9ee")} RG 0.4 w ${xOf(d).toFixed(2)} ${(PDF_H - segTop).toFixed(2)} m ${xOf(d).toFixed(2)} ${(PDF_H - doc.y).toFixed(2)} l S`));
+    if (now >= from && now <= to) doc.ops.push(`${pdfHex("#d93025")} RG 0.9 w ${xOf(now).toFixed(2)} ${(PDF_H - segTop).toFixed(2)} m ${xOf(now).toFixed(2)} ${(PDF_H - doc.y).toFixed(2)} l S`);
+  };
+  const row = (h) => {
+    if (doc.y + h > PDF_H - PDF_M - 14) {
+      flushGrid();
+      doc.newPage();
+      header();
+    }
+  };
+  header();
+  const bar = (s, e, y, h, color, pct) => {
+    const xs = xOf(s),
+      xe = Math.max(xOf(e), xs + 3);
+    doc.rect(xs, y, xe - xs, h, pdfTint(color, 0.62));
+    if (pct > 0) doc.rect(xs, y, (xe - xs) * Math.min(1, pct), h, color);
+  };
+  projects.forEach((p, i) => {
+    row(17);
+    if (i) doc.hline(PDF_M, PDF_M + W, doc.y, "#d9dde3");
+    doc.rect(PDF_M + 2, doc.y + 4, 4, 9, p.color);
+    doc.text(PDF_M + 10, doc.y + 12, pdfFit(p.name, 9, true, labelW - 14), { size: 9, bold: true });
+    if (p.start && p.end) bar(p.start, p.end, doc.y + 4, 9, p.color, p.pct);
+    doc.y += 17;
+    p.tasks.forEach((t) => {
+      const s = t.start || t.end,
+        e = t.end || t.start;
+      if (!s || !e) return;
+      row(11);
+      doc.text(PDF_M + 12, doc.y + 8, pdfFit(`#${t.r.id} ${t.r.Description || ""}`, 7.5, false, labelW - 16), { size: 7.5, color: "#5b6676" });
+      const lane = (state.columnsConfig || []).find((l) => l.statut === t.r.Statut);
+      bar(s, e < s ? s : e, doc.y + 2.5, 5, t.done ? "#2e9e5b" : lane?.color || p.color, 1);
+      doc.y += 11;
+    });
+  });
+  flushGrid();
+  doc.y += 6;
+  doc.text(PDF_M, doc.y + 9, "Trait rouge : aujourd'hui.  Barre projet : partie foncée = avancement.  Barres de tâche : couleur de la colonne (vert = terminée).", { size: 7.5, color: "#7a8494" });
+  doc.y += 14;
+}
+
+// Construit le PDF (fonction testable : ne touche pas au DOM hors mesure de texte).
+function buildPortfolioPdf() {
+  const projects = pfBuildProjects().filter((p) => !pfFilter.size || pfFilter.has(p.name));
+  const lanes = state.columnsConfig || [];
+  const laneOf = (st) => lanes.find((l) => l.statut === st);
+  const orderOf = (st) => {
+    const i = lanes.findIndex((l) => l.statut === st);
+    return i < 0 ? 99 : i;
+  };
+  const doc = new PdfDoc();
+  const W = PDF_W - 2 * PDF_M;
+  const board = activeBoard().name;
+  const now = new Date();
+  const total = projects.reduce((s, p) => s + p.total, 0);
+  const done = projects.reduce((s, p) => s + p.done, 0);
+
+  // --- Titre + synthèse
+  doc.y = PDF_M + 22;
+  doc.text(PDF_M, doc.y, "Tableau — Portefeuille de projets", { size: 18, bold: true, color: "#1b2430" });
+  doc.y += 16;
+  doc.paragraph(PDF_M, `Kanban : ${board}  ·  généré le ${fmtDateTime(now)}`, { size: 9, color: "#5b6676", width: W });
+  const activeFilters = [
+    state.filters.search && `recherche « ${state.filters.search} »`,
+    state.filters.assignee && `assigné à ${state.filters.assignee}`,
+    state.filters.priorite && `priorité ${state.filters.priorite}`,
+    state.filters.type && `type ${state.filters.type}`,
+    pfFilter.size && `projets : ${[...pfFilter].join(", ")}`,
+  ].filter(Boolean);
+  if (activeFilters.length) doc.paragraph(PDF_M, "Filtres actifs : " + activeFilters.join(" ; "), { size: 8.5, color: "#5b6676", width: W });
+  doc.y += 8;
+  doc.paragraph(
+    PDF_M,
+    `${projects.length} projet(s) · ${total} tâche(s) · ${total ? Math.round((done / total) * 100) : 0} % réalisé`,
+    { size: 11, bold: true, width: W },
+  );
+  doc.y += 8;
+
+  // --- Tableau de synthèse par projet
+  const cols = [
+    ["Projet", 175],
+    ["Tâches", 45],
+    ["Réalisé", 50],
+    ["Début", 55],
+    ["Fin", 55],
+    ["Santé", W - 380],
+  ];
+  const drawHead = () => {
+    doc.ensure(20);
+    doc.rect(PDF_M, doc.y, W, 16, "#e8ecf2");
+    let x = PDF_M;
+    cols.forEach(([label, w]) => {
+      doc.text(x + 4, doc.y + 11, label, { size: 8.5, bold: true, color: "#3a4556" });
+      x += w;
+    });
+    doc.y += 16;
+  };
+  drawHead();
+  projects.forEach((p, i) => {
+    const cells = [p.name, String(p.total), `${Math.round(p.pct * 100)} %`, p.start ? fmtDate(p.start) : "—", p.end ? fmtDate(p.end) : "—", p.health.label];
+    const wrapped = cells.map((c, k) => pdfWrap(c, 8.5, false, cols[k][1] - 12));
+    const h = Math.max(...wrapped.map((l) => l.length)) * 11.5 + 6;
+    if (doc.y + h > PDF_H - PDF_M - 14) {
+      doc.newPage();
+      drawHead();
+    }
+    if (i % 2) doc.rect(PDF_M, doc.y, W, h, "#f6f8fb");
+    doc.rect(PDF_M + 3, doc.y + 4, 4, h - 8, p.color);
+    let x = PDF_M;
+    wrapped.forEach((lines, k) => {
+      lines.forEach((ln, j) => doc.text(x + (k === 0 ? 12 : 4), doc.y + 12 + j * 11.5, ln, { size: 8.5, bold: k === 0, color: k === 5 && p.health.cls === "late" ? "#b3261e" : "#222222" }));
+      x += cols[k][1];
+    });
+    doc.y += h;
+  });
+
+  // --- Frise chronologique
+  drawPdfTimeline(doc, projects, W);
+
+  // --- Détail : un bloc par projet, une fiche par tâche
+  const depLabel = (id) => {
+    const t = state.records.find((r) => r.id === id);
+    return t ? `#${id} ${t.Description || "(sans titre)"}` : `#${id}`;
+  };
+  doc.y += 14;
+  projects.forEach((p) => {
+    doc.y += 6;
+    doc.ensure(120); // le titre de projet ne reste jamais seul en bas de page
+    doc.rect(PDF_M, doc.y, W, 24, p.color);
+    doc.text(PDF_M + 8, doc.y + 16, `${p.name}  —  ${p.total} tâche(s), ${Math.round(p.pct * 100)} % réalisé`, { size: 11.5, bold: true, color: "#ffffff" });
+    doc.y += 32;
+    const tasks = p.tasks
+      .map((t) => t.r)
+      .sort((a, b) => orderOf(a.Statut) - orderOf(b.Statut) || ((gristDateToJS(a.Deadline) || 9e15) - (gristDateToJS(b.Deadline) || 9e15)));
+    tasks.forEach((t) => {
+      const lane = laneOf(t.Statut);
+      doc.ensure(70);
+      doc.hline(PDF_M, PDF_M + W, doc.y + 2);
+      doc.y += 6;
+      doc.rect(PDF_M, doc.y + 1, 4, 13, lane?.color || "#888888");
+      const meta = [t.Statut, t.Priorite].filter(Boolean).join("  ·  ");
+      const metaW = pdfTextWidth(pdfSafe(meta), 8.5, true);
+      doc.text(PDF_W - PDF_M - metaW, doc.y + 11, meta, { size: 8.5, bold: true, color: "#4a5565" });
+      const y0 = doc.y;
+      doc.paragraph(PDF_M + 10, `#${t.id}  ${t.Description || "(sans titre)"}`, { size: 10.5, bold: true, width: W - 20 - metaW, color: "#1b2430" });
+      doc.y = Math.max(doc.y, y0 + 14) + 2;
+      const kv = [
+        ["Échéance", fmtDate(gristDateToJS(t.Deadline))],
+        ["Début", fmtDate(gristDateToJS(t.DateDebut))],
+        ["Assigné à", decodeChoiceList(t.AssigneA).join(", ")],
+        ["Responsable", decodeChoiceList(t.Responsable).join(", ")],
+        ["Estimation", t.Estimation ? `${t.Estimation} h` : ""],
+        ["Récurrence", t.Recurrence && t.Recurrence !== "none" ? RECURRENCE_LABELS[t.Recurrence] || t.Recurrence : ""],
+        ["Jalon clé", t.JalonCle ? "Oui" : ""],
+        ["Bloquée par", blockingTasksOf(t).map((b) => depLabel(b.id)).join(" ; ")],
+        ["Dépend de", parseDeps(t.Dependances).map(depLabel).join(" ; ")],
+        ["Créée le", fmtDate(gristDateToJS(t.CreeLe))],
+        ["Dernière MAJ", fmtDateTime(gristDateToJS(t.DerniereMaj))],
+      ].filter(([, v]) => v);
+      // deux colonnes de paires clé/valeur
+      const colW = (W - 10) / 2;
+      for (let i = 0; i < kv.length; i += 2) {
+        const row = kv.slice(i, i + 2).map(([k, v]) => ({ k, lines: pdfWrap(v, 8.5, false, colW - 62) }));
+        const h = Math.max(...row.map((c) => c.lines.length)) * 11 + 2;
+        doc.ensure(h);
+        row.forEach((c, j) => {
+          const x = PDF_M + 10 + j * colW;
+          doc.text(x, doc.y + 9, c.k, { size: 8, bold: true, color: "#6a7485" });
+          c.lines.forEach((ln, m) => doc.text(x + 62, doc.y + 9 + m * 11, ln, { size: 8.5 }));
+        });
+        doc.y += h;
+      }
+      if (t.Notes) {
+        doc.y += 2;
+        doc.paragraph(PDF_M + 10, "Notes", { size: 8, bold: true, color: "#6a7485", width: W - 20 });
+        doc.paragraph(PDF_M + 10, t.Notes, { size: 8.5, width: W - 20 });
+      }
+      const items = parseChecklist(t.Checklist);
+      if (items.length) {
+        doc.y += 2;
+        doc.paragraph(PDF_M + 10, `Sous-tâches (${items.filter((i) => i.done).length}/${items.length})`, { size: 8, bold: true, color: "#6a7485", width: W - 20 });
+        items.forEach((it) => {
+          const when = [it.date, it.dateEnd].filter(Boolean).join(" → ");
+          doc.paragraph(PDF_M + 16, `${it.done ? "[x]" : "[  ]"} ${it.text || it.label || ""}${when ? `  (${when})` : ""}${it.assignees?.length ? `  - ${it.assignees.join(", ")}` : ""}`, { size: 8.5, width: W - 26, color: it.done ? "#6a7485" : "#222222" });
+        });
+      }
+      doc.y += 6;
+    });
+  });
+  if (!projects.length) doc.paragraph(PDF_M, "Aucune tâche à afficher.", { size: 10, width: W });
+  return doc.build({ headerLeft: `Khronos — Tableau · ${board}`, footerLeft: `Généré le ${fmtDateTime(now)}` });
+}
+function exportPortfolioPdf() {
+  const bytes = buildPortfolioPdf();
+  const url = URL.createObjectURL(new Blob([bytes], { type: "application/pdf" }));
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `${slugify(activeBoard().name)}-tableau-${new Date().toISOString().slice(0, 10)}.pdf`;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 2000);
+}
+
 function renderTab(tab) {
   if (tab === "kanban") renderBoard();
   else if (tab === "table") renderPortfolio();
@@ -7160,6 +7623,7 @@ function renderTab(tab) {
     wbResizeCanvas();
     renderWbOverlay();
   } else if (tab === "dashboard") renderDashboard();
+  renderBoardSelect();
   refreshFilterOptions();
   refreshOverdueBadge();
   renderGlobalStats();
