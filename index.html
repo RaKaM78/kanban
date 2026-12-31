@@ -325,6 +325,7 @@ body {
   gap: 16px;
 }
 .pf-timeline {
+  --pf-lbl-w: 200px;
   background: var(--surface);
   border-radius: 12px;
   box-shadow: var(--shadow);
@@ -342,8 +343,9 @@ body {
   background: var(--surface);
 }
 .pf-head-lbl {
-  min-width: 200px;
-  max-width: 200px;
+  position: relative;
+  min-width: var(--pf-lbl-w);
+  max-width: var(--pf-lbl-w);
   padding: 8px 12px;
   font-weight: 700;
   font-size: 12px;
@@ -394,9 +396,33 @@ body {
 .pf-row.dim {
   opacity: 0.35;
 }
+.pf-resizer {
+  position: absolute;
+  top: 0;
+  right: -4px;
+  width: 9px;
+  height: 100%;
+  cursor: col-resize;
+  z-index: 3;
+  touch-action: none;
+}
+.pf-resizer::after {
+  content: "";
+  position: absolute;
+  left: 4px;
+  top: 25%;
+  height: 50%;
+  width: 2px;
+  border-radius: 2px;
+  background: var(--border);
+}
+.pf-resizer:hover::after,
+.pf-resizer.drag::after {
+  background: var(--accent, #3b82f6);
+}
 .pf-lbl {
-  min-width: 200px;
-  max-width: 200px;
+  min-width: var(--pf-lbl-w);
+  max-width: var(--pf-lbl-w);
   flex: none;
   padding: 8px 12px;
   display: grid;
@@ -4853,8 +4879,8 @@ function pfRenderTimeline(projects, base) {
     const isYear = i === 0 || d.getMonth() === 0;
     months += `<div class="${isYear ? "year" : ""}">${d.toLocaleDateString("fr-FR", { month: "short" })}${isYear ? " " + d.getFullYear() : ""}</div>`;
   }
-  let html = `<div class="pf-timeline"><div class="pf-head">
-    <div class="pf-head-lbl">Projet</div>
+  let html = `<div class="pf-timeline" style="--pf-lbl-w:${pfLabelW()}px"><div class="pf-head">
+    <div class="pf-head-lbl">Projet<span class="pf-resizer" id="pfResizer" title="Glisser pour élargir la colonne · double-clic : ajuster au plus long titre"></span></div>
     <div class="pf-months-wrap"><div class="pf-months">${months}</div>
     ${showToday ? `<span class="pf-today-tag" style="left:${tp * 100}%">Aujourd'hui</span>` : ""}</div>
   </div>`;
@@ -4936,7 +4962,7 @@ function pfRenderTaskRow(task, project, base) {
     })
     .join("");
   return `<div class="pf-row pf-task-row" data-id="${r.id}">
-    <div class="pf-lbl pf-task-lbl"><span class="pf-task-name">↳ ${escapeHtml(r.Description || "(sans titre)")}</span></div>
+    <div class="pf-lbl pf-task-lbl"><span class="pf-task-name" title="${escapeHtml(r.Description || "(sans titre)")}">↳ ${escapeHtml(r.Description || "(sans titre)")}</span></div>
     <div class="pf-track pf-task-track">${bar}${markers}</div>
   </div>`;
 }
@@ -5107,7 +5133,51 @@ function renderPortfolio() {
   main.innerHTML = totalTasks
     ? pfRenderTimeline(projects, base) + pfRenderBoard(projects)
     : `<p style="padding:20px;color:#888;">Aucune tâche.</p>`;
+  pfBindResizer();
   requestAnimationFrame(pfDrawDependencyArrows);
+}
+// Largeur de la colonne « Projet » : réglable par glisser-déposer, mémorisée sur l'appareil.
+const PF_LBL_MIN = 140,
+  PF_LBL_MAX = 640;
+const pfLabelWStore = makeLocalStore("khronos_pf_label_w");
+const pfLabelW = () => {
+  const v = Number(pfLabelWStore.load());
+  return Number.isFinite(v) && v > 0 ? Math.min(PF_LBL_MAX, Math.max(PF_LBL_MIN, v)) : 200;
+};
+function pfBindResizer() {
+  const h = document.getElementById("pfResizer");
+  const wrap = document.querySelector(".pf-timeline");
+  if (!h || !wrap) return;
+  const apply = (w) => wrap.style.setProperty("--pf-lbl-w", Math.round(Math.min(PF_LBL_MAX, Math.max(PF_LBL_MIN, w))) + "px");
+  const current = () => parseFloat(getComputedStyle(wrap).getPropertyValue("--pf-lbl-w")) || 200;
+  h.addEventListener("click", (e) => e.stopPropagation());
+  h.addEventListener("pointerdown", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const x0 = e.clientX,
+      w0 = current();
+    h.classList.add("drag");
+    h.setPointerCapture(e.pointerId);
+    const move = (ev) => apply(w0 + ev.clientX - x0);
+    const up = () => {
+      h.classList.remove("drag");
+      h.removeEventListener("pointermove", move);
+      h.removeEventListener("pointerup", up);
+      h.removeEventListener("pointercancel", up);
+      pfLabelWStore.save(current());
+      pfDrawDependencyArrows();
+    };
+    h.addEventListener("pointermove", move);
+    h.addEventListener("pointerup", up);
+    h.addEventListener("pointercancel", up);
+  });
+  h.addEventListener("dblclick", (e) => {
+    e.stopPropagation();
+    const widest = Math.max(0, ...[...wrap.querySelectorAll(".pf-lbl-name span, .pf-task-name")].map((n) => n.scrollWidth));
+    apply(widest + 96); // marge : puce, % d'avancement, retrait des tâches
+    pfLabelWStore.save(current());
+    pfDrawDependencyArrows();
+  });
 }
 // Flèches de dépendance entre tâches liées, dessinées par-dessus la frise (seulement entre
 // deux tâches dont le projet est actuellement déplié, puisque ce sont les seules dont la
@@ -7260,14 +7330,28 @@ const pdfHex = (hex) => {
 };
 let _pdfCtx = null;
 // Arial/Liberation Sans ont les mêmes métriques que Helvetica : mesure fiable via canvas.
+// Largeurs Helvetica / Helvetica-Bold (AFM, unités de 1/1000 em) : mesure exacte et identique sur tous
+// les navigateurs, au lieu d'une mesure canvas qui dépend des polices installées.
+const _AFM = (regular, bold) => {
+  const keys = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~";
+  return { r: Object.fromEntries([...keys].map((k, i) => [k, regular[i]])), b: Object.fromEntries([...keys].map((k, i) => [k, bold[i]])) };
+};
+const PDF_AFM = _AFM(
+  [278,278,355,556,556,889,667,191,333,333,389,584,278,333,278,278,556,556,556,556,556,556,556,556,556,556,278,278,584,584,584,556,1015,667,667,722,722,667,611,778,722,278,500,667,556,833,722,778,667,778,722,667,611,722,667,944,667,667,611,278,278,278,469,556,333,556,556,500,556,556,278,556,556,222,222,500,222,833,556,556,556,556,333,500,278,556,500,722,500,500,500,334,260,334,584],
+  [278,333,474,556,556,889,722,238,333,333,389,584,278,333,278,278,556,556,556,556,556,556,556,556,556,556,333,333,584,584,584,611,975,722,722,722,722,667,611,778,722,278,556,722,611,833,722,778,667,778,722,667,611,722,667,944,667,667,611,333,278,333,584,556,333,556,611,556,611,556,333,611,611,278,278,556,278,889,611,611,611,611,389,556,333,611,556,778,556,556,500,389,280,389,584],
+);
 function pdfTextWidth(str, size, bold) {
-  try {
-    _pdfCtx = _pdfCtx || document.createElement("canvas").getContext("2d");
-    _pdfCtx.font = `${bold ? "bold " : ""}${size}px Helvetica, Arial, "Liberation Sans", sans-serif`;
-    return _pdfCtx.measureText(str).width;
-  } catch {
-    return str.length * size * 0.52;
+  const tbl = bold ? PDF_AFM.b : PDF_AFM.r;
+  let w = 0;
+  for (const ch of String(str ?? "")) {
+    let u = tbl[ch];
+    if (u === undefined) {
+      const base = ch.normalize("NFD")[0]; // lettre accentuée -> largeur de la lettre de base
+      u = tbl[base] ?? (ch === "œ" ? 944 : ch === "Œ" ? 1000 : 556);
+    }
+    w += u;
   }
+  return (w * size) / 1000;
 }
 function pdfWrap(str, size, bold, maxW) {
   const lines = [];
@@ -7295,29 +7379,35 @@ function pdfWrap(str, size, bold, maxW) {
   return lines.length ? lines : [""];
 }
 class PdfDoc {
-  constructor() {
+  constructor({ landscape = false } = {}) {
     this.pages = [];
-    this.newPage();
+    this.newPage(landscape);
   }
-  newPage() {
+  // Chaque page garde ses dimensions : portrait (A4) ou paysage ; une nouvelle page hérite de l'orientation courante.
+  newPage(landscape = this.landscape) {
+    this.landscape = landscape;
+    this.pw = landscape ? PDF_H : PDF_W;
+    this.ph = landscape ? PDF_W : PDF_H;
     this.ops = [];
+    this.ops.w = this.pw;
+    this.ops.h = this.ph;
     this.pages.push(this.ops);
     this.y = PDF_M + 18; // espace pour l'en-tête
     return this.y;
   }
   ensure(h) {
-    if (this.y + h > PDF_H - PDF_M - 14) this.newPage();
+    if (this.y + h > this.ph - PDF_M - 14) this.newPage();
   }
   text(x, y, str, { size = 9, bold = false, color = "#222222" } = {}) {
     const s = pdfEsc(pdfSafe(str));
     if (!s) return;
-    this.ops.push(`BT /${bold ? "F2" : "F1"} ${size} Tf ${pdfHex(color)} rg ${x.toFixed(2)} ${(PDF_H - y).toFixed(2)} Td (${s}) Tj ET`);
+    this.ops.push(`BT /${bold ? "F2" : "F1"} ${size} Tf ${pdfHex(color)} rg ${x.toFixed(2)} ${(this.ph - y).toFixed(2)} Td (${s}) Tj ET`);
   }
   rect(x, y, w, h, color) {
-    this.ops.push(`${pdfHex(color)} rg ${x.toFixed(2)} ${(PDF_H - y - h).toFixed(2)} ${w.toFixed(2)} ${h.toFixed(2)} re f`);
+    this.ops.push(`${pdfHex(color)} rg ${x.toFixed(2)} ${(this.ph - y - h).toFixed(2)} ${w.toFixed(2)} ${h.toFixed(2)} re f`);
   }
   hline(x1, x2, y, color = "#d9dde3") {
-    this.ops.push(`${pdfHex(color)} RG 0.5 w ${x1.toFixed(2)} ${(PDF_H - y).toFixed(2)} m ${x2.toFixed(2)} ${(PDF_H - y).toFixed(2)} l S`);
+    this.ops.push(`${pdfHex(color)} RG 0.5 w ${x1.toFixed(2)} ${(this.ph - y).toFixed(2)} m ${x2.toFixed(2)} ${(this.ph - y).toFixed(2)} l S`);
   }
   // Écrit un paragraphe (avec sauts de page) ; renvoie le nombre de lignes.
   paragraph(x, str, { size = 9, bold = false, color, width, lead = 1.32 } = {}) {
@@ -7334,11 +7424,13 @@ class PdfDoc {
     const n = this.pages.length;
     this.pages.forEach((ops, i) => {
       this.ops = ops;
+      this.pw = ops.w;
+      this.ph = ops.h;
       this.text(PDF_M, PDF_M - 6, headerLeft, { size: 8.5, bold: true, color: "#4a5565" });
-      this.hline(PDF_M, PDF_W - PDF_M, PDF_M - 1, "#c9ced6");
-      this.text(PDF_M, PDF_H - 22, footerLeft, { size: 7.5, color: "#7a8494" });
+      this.hline(PDF_M, this.pw - PDF_M, PDF_M - 1, "#c9ced6");
+      this.text(PDF_M, this.ph - 22, footerLeft, { size: 7.5, color: "#7a8494" });
       const pg = `Page ${i + 1} / ${n}`;
-      this.text(PDF_W - PDF_M - pdfTextWidth(pg, 7.5, false), PDF_H - 22, pg, { size: 7.5, color: "#7a8494" });
+      this.text(this.pw - PDF_M - pdfTextWidth(pg, 7.5, false), this.ph - 22, pg, { size: 7.5, color: "#7a8494" });
     });
     const objs = [];
     const add = (body) => objs.push(body) && objs.length;
@@ -7348,7 +7440,7 @@ class PdfDoc {
     add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>");
     this.pages.forEach((ops, i) => {
       const stream = ops.join("\n");
-      add(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${PDF_W} ${PDF_H}] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents ${6 + i * 2} 0 R >>`);
+      add(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${ops.w} ${ops.h}] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents ${6 + i * 2} 0 R >>`);
       add(`<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`);
     });
     let out = "%PDF-1.4\n";
@@ -7390,7 +7482,15 @@ function drawPdfTimeline(doc, projects, W) {
   if (to > maxTo) to = maxTo;
   const months = [];
   for (let d = new Date(from); d < to; d = new Date(d.getFullYear(), d.getMonth() + 1, 1)) months.push(new Date(d));
-  const labelW = 135,
+  // Colonne des libellés : s'élargit jusqu'à 45 % de la page pour afficher les titres en entier.
+  const wantW = Math.max(
+    0,
+    ...dated.flatMap((p) => [
+      pdfTextWidth(pdfSafe(p.name), 9, true) + 14,
+      ...p.tasks.map((t) => pdfTextWidth(pdfSafe(`#${t.r.id} ${t.r.Description || ""}`), 7.5, false) + 16),
+    ]),
+  );
+  const labelW = Math.round(Math.min(W * 0.45, Math.max(135, wantW + 14))),
     x0 = PDF_M + labelW,
     gw = W - labelW,
     span = to - from;
@@ -7419,11 +7519,11 @@ function drawPdfTimeline(doc, projects, W) {
   // Quadrillage des mois + ligne « aujourd'hui », tracés sur le segment de page écoulé.
   const flushGrid = () => {
     if (doc.y <= segTop) return;
-    months.forEach((d) => doc.ops.push(`${pdfHex("#e6e9ee")} RG 0.4 w ${xOf(d).toFixed(2)} ${(PDF_H - segTop).toFixed(2)} m ${xOf(d).toFixed(2)} ${(PDF_H - doc.y).toFixed(2)} l S`));
-    if (now >= from && now <= to) doc.ops.push(`${pdfHex("#d93025")} RG 0.9 w ${xOf(now).toFixed(2)} ${(PDF_H - segTop).toFixed(2)} m ${xOf(now).toFixed(2)} ${(PDF_H - doc.y).toFixed(2)} l S`);
+    months.forEach((d) => doc.ops.push(`${pdfHex("#e6e9ee")} RG 0.4 w ${xOf(d).toFixed(2)} ${(doc.ph - segTop).toFixed(2)} m ${xOf(d).toFixed(2)} ${(doc.ph - doc.y).toFixed(2)} l S`));
+    if (now >= from && now <= to) doc.ops.push(`${pdfHex("#d93025")} RG 0.9 w ${xOf(now).toFixed(2)} ${(doc.ph - segTop).toFixed(2)} m ${xOf(now).toFixed(2)} ${(doc.ph - doc.y).toFixed(2)} l S`);
   };
   const row = (h) => {
-    if (doc.y + h > PDF_H - PDF_M - 14) {
+    if (doc.y + h > doc.ph - PDF_M - 14) {
       flushGrid();
       doc.newPage();
       header();
@@ -7437,21 +7537,26 @@ function drawPdfTimeline(doc, projects, W) {
     if (pct > 0) doc.rect(xs, y, (xe - xs) * Math.min(1, pct), h, color);
   };
   projects.forEach((p, i) => {
-    row(17);
+    const nameLines = pdfWrap(p.name, 9, true, labelW - 20);
+    const ph = Math.max(17, nameLines.length * 11 + 6);
+    row(ph);
     if (i) doc.hline(PDF_M, PDF_M + W, doc.y, "#d9dde3");
-    doc.rect(PDF_M + 2, doc.y + 4, 4, 9, p.color);
-    doc.text(PDF_M + 10, doc.y + 12, pdfFit(p.name, 9, true, labelW - 14), { size: 9, bold: true });
-    if (p.start && p.end) bar(p.start, p.end, doc.y + 4, 9, p.color, p.pct);
-    doc.y += 17;
+    doc.rect(PDF_M + 2, doc.y + 4, 4, ph - 8, p.color);
+    nameLines.forEach((ln, k) => doc.text(PDF_M + 10, doc.y + 12 + k * 11, ln, { size: 9, bold: true }));
+    if (p.start && p.end) bar(p.start, p.end, doc.y + (ph - 9) / 2, 9, p.color, p.pct);
+    doc.y += ph;
     p.tasks.forEach((t) => {
       const s = t.start || t.end,
         e = t.end || t.start;
       if (!s || !e) return;
-      row(11);
-      doc.text(PDF_M + 12, doc.y + 8, pdfFit(`#${t.r.id} ${t.r.Description || ""}`, 7.5, false, labelW - 16), { size: 7.5, color: "#5b6676" });
+      // Titre jamais coupé : il passe à la ligne dans la colonne « Projet » (autant de lignes que nécessaire).
+      const shown = pdfWrap(`#${t.r.id} ${t.r.Description || ""}`, 7.5, false, labelW - 20);
+      const h = Math.max(11, shown.length * 8.5 + 2.5);
+      row(h);
+      shown.forEach((ln, k) => doc.text(PDF_M + 12, doc.y + 8 + k * 8.5, ln, { size: 7.5, color: "#5b6676" }));
       const lane = (state.columnsConfig || []).find((l) => l.statut === t.r.Statut);
-      bar(s, e < s ? s : e, doc.y + 2.5, 5, t.done ? "#2e9e5b" : lane?.color || p.color, 1);
-      doc.y += 11;
+      bar(s, e < s ? s : e, doc.y + (h - 5) / 2, 5, t.done ? "#2e9e5b" : lane?.color || p.color, 1);
+      doc.y += h;
     });
   });
   flushGrid();
@@ -7469,8 +7574,9 @@ function buildPortfolioPdf(headerName = DEFAULT_PDF_HEADER) {
     const i = lanes.findIndex((l) => l.statut === st);
     return i < 0 ? 99 : i;
   };
-  const doc = new PdfDoc();
-  const W = PDF_W - 2 * PDF_M;
+  // Page 1 (et suivantes tant qu'il y a synthèse + frise) en paysage ; les fiches détaillées repassent en portrait.
+  const doc = new PdfDoc({ landscape: true });
+  let W = doc.pw - 2 * PDF_M;
   const board = activeBoard().name;
   const now = new Date();
   const total = projects.reduce((s, p) => s + p.total, 0);
@@ -7499,12 +7605,12 @@ function buildPortfolioPdf(headerName = DEFAULT_PDF_HEADER) {
 
   // --- Tableau de synthèse par projet
   const cols = [
-    ["Projet", 175],
+    ["Projet", W - 345],
     ["Tâches", 45],
     ["Réalisé", 50],
     ["Début", 55],
     ["Fin", 55],
-    ["Santé", W - 380],
+    ["Santé", 140],
   ];
   const drawHead = () => {
     doc.ensure(20);
@@ -7521,7 +7627,7 @@ function buildPortfolioPdf(headerName = DEFAULT_PDF_HEADER) {
     const cells = [p.name, String(p.total), `${Math.round(p.pct * 100)} %`, p.start ? fmtDate(p.start) : "—", p.end ? fmtDate(p.end) : "—", p.health.label];
     const wrapped = cells.map((c, k) => pdfWrap(c, 8.5, false, cols[k][1] - 12));
     const h = Math.max(...wrapped.map((l) => l.length)) * 11.5 + 6;
-    if (doc.y + h > PDF_H - PDF_M - 14) {
+    if (doc.y + h > doc.ph - PDF_M - 14) {
       doc.newPage();
       drawHead();
     }
@@ -7543,7 +7649,10 @@ function buildPortfolioPdf(headerName = DEFAULT_PDF_HEADER) {
     const t = state.records.find((r) => r.id === id);
     return t ? `#${id} ${t.Description || "(sans titre)"}` : `#${id}`;
   };
-  doc.y += 14;
+  if (projects.length) {
+    doc.newPage(false); // retour en portrait pour les fiches
+    W = doc.pw - 2 * PDF_M;
+  }
   projects.forEach((p) => {
     doc.y += 6;
     doc.ensure(120); // le titre de projet ne reste jamais seul en bas de page
@@ -7561,7 +7670,7 @@ function buildPortfolioPdf(headerName = DEFAULT_PDF_HEADER) {
       doc.rect(PDF_M, doc.y + 1, 4, 13, lane?.color || "#888888");
       const meta = [t.Statut, t.Priorite].filter(Boolean).join("  ·  ");
       const metaW = pdfTextWidth(pdfSafe(meta), 8.5, true);
-      doc.text(PDF_W - PDF_M - metaW, doc.y + 11, meta, { size: 8.5, bold: true, color: "#4a5565" });
+      doc.text(doc.pw - PDF_M - metaW, doc.y + 11, meta, { size: 8.5, bold: true, color: "#4a5565" });
       const y0 = doc.y;
       doc.paragraph(PDF_M + 10, `#${t.id}  ${t.Description || "(sans titre)"}`, { size: 10.5, bold: true, width: W - 20 - metaW, color: "#1b2430" });
       doc.y = Math.max(doc.y, y0 + 14) + 2;
